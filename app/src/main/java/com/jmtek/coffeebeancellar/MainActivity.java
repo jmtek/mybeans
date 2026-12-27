@@ -8,6 +8,7 @@ import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
@@ -25,6 +26,7 @@ import android.os.Handler;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
+import android.util.Base64;
 import android.util.LruCache;
 import android.view.Gravity;
 import android.view.View;
@@ -41,7 +43,16 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.text.Collator;
 import java.time.LocalDate;
 import java.time.LocalTime;
@@ -50,10 +61,16 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Enumeration;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public class MainActivity extends Activity {
     private static final int PICK_BEAN_IMAGES = 301;
@@ -96,16 +113,20 @@ public class MainActivity extends Activity {
     private static final String[] GRINDER_OPTIONS = {
             "Comandante C40", "1Zpresso K-Ultra", "Timemore C3", "Fellow Ode", "电动磨豆机", "其他 / 未记录"
     };
+    private static final String[] BREW_METHODS = {"手冲", "意式", "爱乐压", "冷萃"};
     private static final String[] ORIGIN_OPTIONS = {"埃塞俄比亚", "哥伦比亚", "肯尼亚", "巴拿马", "危地马拉", "哥斯达黎加", "巴西", "印尼", "云南"};
     private static final String[] PROCESS_OPTIONS = {"水洗", "日晒", "厌氧日晒", "厌氧水洗", "蜜处理", "湿刨", "双重发酵"};
     private static final String[] ROAST_OPTIONS = {"浅烘", "浅中烘", "中烘", "中深烘", "深烘"};
     private static final String[] FLAVOR_OPTIONS = {"花香", "柑橘", "莓果", "热带水果", "核果", "茶感", "蜂蜜", "焦糖", "巧克力", "坚果", "香料", "酒香"};
 
     private CoffeeDb db;
+    private SharedPreferences preferences;
     private LinearLayout root;
     private LinearLayout content;
+    private ScrollView pageScroll;
     private FrameLayout shell;
     private String tab = "beans";
+    private String settingsReturnTab = "beans";
     private long brewBeanId = -1;
     private boolean beanGalleryMode = true;
     private String productTypeFilter = "全部";
@@ -118,8 +139,10 @@ public class MainActivity extends Activity {
     private BrewDraft brewDraft = new BrewDraft();
     private ImageUploadField brewImageField;
     private ImageUploadField pendingImageField;
+    private String pendingReplacementImageUri;
     private LruCache<String, Bitmap> imageCache;
     private final ExecutorService imageExecutor = Executors.newFixedThreadPool(2);
+    private LanExportServer lanExportServer;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -132,6 +155,7 @@ public class MainActivity extends Activity {
             }
         };
         db = new CoffeeDb(this);
+        preferences = getSharedPreferences("brew_settings", MODE_PRIVATE);
         db.seedIfEmpty();
         showSplash();
     }
@@ -139,7 +163,24 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != PICK_BEAN_IMAGES || resultCode != RESULT_OK || pendingImageField == null || data == null) return;
+        if (requestCode != PICK_BEAN_IMAGES || resultCode != RESULT_OK || data == null) return;
+        if (pendingReplacementImageUri != null) {
+            String oldUri = pendingReplacementImageUri;
+            pendingReplacementImageUri = null;
+            Uri selected = data.getData();
+            if (selected == null && data.getClipData() != null && data.getClipData().getItemCount() > 0) {
+                selected = data.getClipData().getItemAt(0).getUri();
+            }
+            List<String> replacement = new ArrayList<>();
+            addPickedImage(replacement, selected, data);
+            if (replacement.isEmpty()) return;
+            int replaced = db.replaceImageUri(oldUri, replacement.get(0));
+            imageCache.evictAll();
+            render();
+            Toast.makeText(this, replaced > 0 ? "新图片已保存到豆库并替换失效图片" : "新图片已保存，但原记录未找到", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (pendingImageField == null) return;
         List<String> picked = new ArrayList<>();
         ClipData clip = data.getClipData();
         if (clip != null) {
@@ -159,8 +200,133 @@ public class MainActivity extends Activity {
             int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
             getContentResolver().takePersistableUriPermission(uri, flags & Intent.FLAG_GRANT_READ_URI_PERMISSION);
         } catch (Exception ignored) {}
-        String value = uri.toString();
-        if (!picked.contains(value)) picked.add(value);
+        String storedUri = copyImageToPrivateStorage(uri);
+        if (storedUri == null) {
+            Toast.makeText(this, "图片副本保存失败，请确认原图已下载后重试", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!picked.contains(storedUri)) picked.add(storedUri);
+    }
+
+    private String copyImageToPrivateStorage(Uri source) {
+        File imageDir = new File(getFilesDir(), "images");
+        if (!imageDir.exists() && !imageDir.mkdirs()) return null;
+        File temp = new File(imageDir, ".pending_" + System.nanoTime());
+        File destination = new File(imageDir, "bean_" + System.currentTimeMillis() + "_" + Math.abs(System.nanoTime()) + ".jpg");
+        try (InputStream in = getContentResolver().openInputStream(source);
+             FileOutputStream out = new FileOutputStream(temp)) {
+            if (in == null) return null;
+            byte[] buffer = new byte[16 * 1024];
+            int count;
+            while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+            out.flush();
+            if (!temp.renameTo(destination)) return null;
+            return Uri.fromFile(destination).toString();
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (temp.exists()) temp.delete();
+        }
+    }
+
+    private String lanAddress() {
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            while (interfaces.hasMoreElements()) {
+                NetworkInterface network = interfaces.nextElement();
+                if (!network.isUp() || network.isLoopback()) continue;
+                Enumeration<java.net.InetAddress> addresses = network.getInetAddresses();
+                while (addresses.hasMoreElements()) {
+                    java.net.InetAddress address = addresses.nextElement();
+                    if (address instanceof Inet4Address && !address.isLoopbackAddress()) return address.getHostAddress();
+                }
+            }
+        } catch (Exception ignored) { }
+        return "未找到局域网地址";
+    }
+
+    private String firstImage(String raw) {
+        List<String> images = imageList(raw);
+        return images.isEmpty() ? "" : images.get(0);
+    }
+
+    private String exportImageBase64(String raw) {
+        String image = firstImage(raw);
+        if (isBlank(image)) return "";
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            try (InputStream in = getContentResolver().openInputStream(Uri.parse(image))) { BitmapFactory.decodeStream(in, null, bounds); }
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            int largest = Math.max(bounds.outWidth, bounds.outHeight), sample = 1;
+            while (largest / sample > 640) sample *= 2;
+            options.inSampleSize = sample;
+            Bitmap bitmap;
+            try (InputStream in = getContentResolver().openInputStream(Uri.parse(image))) { bitmap = BitmapFactory.decodeStream(in, null, options); }
+            if (bitmap == null) return "";
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 75, out);
+            bitmap.recycle();
+            return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+        } catch (Exception ignored) { return ""; }
+    }
+
+    private String exportTvData() {
+        try {
+            JSONObject root = new JSONObject();
+            root.put("updated_at", System.currentTimeMillis());
+            JSONArray beans = new JSONArray();
+            for (Bean bean : db.beans()) {
+                JSONObject item = new JSONObject();
+                item.put("name", bean.name); item.put("roaster", bean.roaster); item.put("origin", bean.origin);
+                item.put("process", bean.process); item.put("roast", bean.roastLevel); item.put("tags", bean.flavorTags);
+                item.put("total", bean.totalGram); item.put("remaining", bean.remainingGram); item.put("image", exportImageBase64(!isBlank(bean.beanImageUris) ? bean.beanImageUris : bean.packageImageUris));
+                beans.put(item);
+            }
+            JSONArray brews = new JSONArray();
+            for (Brew brew : db.brews(500, -1)) {
+                JSONObject item = new JSONObject();
+                item.put("bean", brew.beanName); item.put("date", brew.date); item.put("time", brew.brewTime); item.put("method", brew.method);
+                item.put("dose", brew.dose); item.put("water", brew.water); item.put("score", brew.score); item.put("note", brew.note); item.put("image", exportImageBase64(brew.imageUris));
+                brews.put(item);
+            }
+            root.put("beans", beans); root.put("brews", brews);
+            return root.toString();
+        } catch (Exception e) { return "{\"beans\":[],\"brews\":[]}"; }
+    }
+
+    private class LanExportServer {
+        final ServerSocket socket;
+        final int port;
+        final String token;
+        volatile boolean running;
+
+        LanExportServer() throws Exception {
+            socket = new ServerSocket(0);
+            port = socket.getLocalPort();
+            token = String.format(Locale.CHINA, "%06d", new Random().nextInt(1000000));
+        }
+
+        void start() {
+            running = true;
+            imageExecutor.execute(() -> {
+                while (running) try { handle(socket.accept()); } catch (Exception ignored) { }
+            });
+        }
+
+        void stop() { running = false; try { socket.close(); } catch (Exception ignored) { } }
+
+        void handle(Socket client) {
+            try (Socket socket = client; BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream())); OutputStream out = socket.getOutputStream()) {
+                String line = reader.readLine();
+                String headerLine;
+                while ((headerLine = reader.readLine()) != null && !headerLine.isEmpty()) { }
+                boolean allowed = line != null && line.startsWith("GET /export") && line.contains("token=" + token);
+                byte[] body = (allowed ? exportTvData() : "拒绝访问").getBytes("UTF-8");
+                String header = "HTTP/1.1 " + (allowed ? "200 OK" : "403 Forbidden") + "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + body.length + "\r\nConnection: close\r\n\r\n";
+                out.write(header.getBytes("UTF-8")); out.write(body); out.flush();
+            } catch (Exception ignored) { }
+        }
     }
 
     private void buildShell() {
@@ -199,6 +365,7 @@ public class MainActivity extends Activity {
         root.addView(header(), new LinearLayout.LayoutParams(-1, dp(52)));
 
         ScrollView scroll = new ScrollView(this);
+        pageScroll = scroll;
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         // Bottom navigation occupies its own layout row, so a large scroll inset here
@@ -213,8 +380,9 @@ public class MainActivity extends Activity {
         if ("stats".equals(tab)) renderStats();
         if ("alerts".equals(tab)) renderAlerts();
         if ("photos".equals(tab)) renderPhotos();
+        if ("settings".equals(tab)) renderSettingsPage();
 
-        root.addView(nav(), new LinearLayout.LayoutParams(-1, dp(72)));
+        if (!"settings".equals(tab)) root.addView(nav(), new LinearLayout.LayoutParams(-1, dp(72)));
     }
 
     private View header() {
@@ -231,6 +399,17 @@ public class MainActivity extends Activity {
             render();
         });
         box.addView(bell, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        TextView settings = iconButton("⚙", INK, Color.argb(68, 34, 157, 139), Color.argb(90, 255, 255, 255));
+        settings.setTextSize(18);
+        settings.setContentDescription("系统配置");
+        settings.setOnClickListener(v -> {
+            if (!"settings".equals(tab)) settingsReturnTab = tab;
+            tab = "settings";
+            render();
+        });
+        LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        settingsLp.setMargins(dp(8), 0, 0, 0);
+        box.addView(settings, settingsLp);
         return box;
     }
 
@@ -246,6 +425,188 @@ public class MainActivity extends Activity {
         addNav(nav, "stats", "◌", "算一算", false);
         addNav(nav, "photos", "▦", "冲煮册", false);
         return nav;
+    }
+
+    private List<String> configuredGrinders() {
+        List<String> values = new ArrayList<>();
+        String saved = preferences.getString("grinders", "");
+        if (!isBlank(saved)) {
+            for (String item : saved.split("\\n")) if (!isBlank(item) && !values.contains(item.trim())) values.add(item.trim());
+        }
+        if (values.isEmpty()) Collections.addAll(values, GRINDER_OPTIONS);
+        return values;
+    }
+
+    private String grinderKey(String name, String roast) {
+        return "dial_" + Integer.toHexString((name + "|" + roast).hashCode());
+    }
+
+    private String defaultDial(String grinder, String roast) {
+        if (isBlank(grinder) || "选择磨豆机".equals(grinder)) return "";
+        return preferences.getString(grinderKey(grinder, cleanText(roast, "浅烘")), "");
+    }
+
+    private String defaultBrewValue(String method, String field, String fallback) {
+        return preferences.getString("brew_" + method + "_" + field, fallback);
+    }
+
+    private void applyMethodDefaults(String method, EditText dose, EditText water, EditText temp, EditText extractionTime) {
+        dose.setText(defaultBrewValue(method, "dose", "15"));
+        water.setText(defaultBrewValue(method, "water", "240"));
+        temp.setText(defaultBrewValue(method, "temp", "92"));
+        extractionTime.setText(defaultBrewValue(method, "time", "2:30"));
+    }
+
+    private void saveGrinders(List<String> grinders) {
+        StringBuilder joined = new StringBuilder();
+        for (String grinder : grinders) {
+            if (isBlank(grinder)) continue;
+            if (joined.length() > 0) joined.append("\n");
+            joined.append(grinder.trim());
+        }
+        preferences.edit().putString("grinders", joined.toString()).apply();
+    }
+
+    private void renderSettingsPage() {
+        LinearLayout title = new LinearLayout(this);
+        title.setOrientation(LinearLayout.HORIZONTAL);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        TextView back = iconButton("‹", INK, CREAM, LINE);
+        back.setTextSize(28);
+        back.setContentDescription("返回");
+        back.setOnClickListener(v -> { tab = settingsReturnTab; render(); });
+        title.addView(back, new LinearLayout.LayoutParams(dp(42), dp(42)));
+        LinearLayout copy = new LinearLayout(this);
+        copy.setOrientation(LinearLayout.VERTICAL);
+        copy.setPadding(dp(12), 0, 0, 0);
+        copy.addView(text("系统配置", 26, INK, true));
+        copy.addView(text("默认值会用于新的冲煮记录", 13, MUTED, false));
+        title.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+        content.addView(title, fullMargin());
+        LinearLayout grinders = new LinearLayout(this);
+        grinders.setOrientation(LinearLayout.VERTICAL);
+        List<String> configured = configuredGrinders();
+        for (int i = 0; i < configured.size(); i++) {
+            String grinder = configured.get(i);
+            final int index = i;
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            Button item = subtleButton(grinder + "  ›");
+            item.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+            item.setOnClickListener(v -> showGrinderSettingsDialog(grinder, false));
+            row.addView(item, new LinearLayout.LayoutParams(0, dp(44), 1));
+            TextView up = iconButton("↑", INK, CREAM, LINE);
+            up.setEnabled(index > 0);
+            up.setOnClickListener(v -> { Collections.swap(configured, index, index - 1); saveGrinders(configured); render(); });
+            row.addView(up, new LinearLayout.LayoutParams(dp(34), dp(34)));
+            TextView down = iconButton("↓", INK, CREAM, LINE);
+            down.setEnabled(index < configured.size() - 1);
+            down.setOnClickListener(v -> { Collections.swap(configured, index, index + 1); saveGrinders(configured); render(); });
+            row.addView(down, new LinearLayout.LayoutParams(dp(34), dp(34)));
+            TextView remove = iconButton("×", ROSE, ROSE_SOFT, Color.TRANSPARENT);
+            remove.setOnClickListener(v -> { configured.remove(index); saveGrinders(configured); Toast.makeText(this, "已删除「" + grinder + "」", Toast.LENGTH_SHORT).show(); render(); });
+            row.addView(remove, new LinearLayout.LayoutParams(dp(34), dp(34)));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(44));
+            lp.setMargins(0, dp(5), 0, 0);
+            grinders.addView(row, lp);
+        }
+        Button addGrinder = subtleButton("＋ 添加磨豆机");
+        addGrinder.setOnClickListener(v -> showGrinderSettingsDialog("", true));
+        grinders.addView(addGrinder, new LinearLayout.LayoutParams(-1, dp(44)));
+
+        LinearLayout defaults = new LinearLayout(this);
+        defaults.setOrientation(LinearLayout.VERTICAL);
+        for (String method : BREW_METHODS) {
+            String summary = String.format(Locale.CHINA, "%s  ·  %sg / %sml / %s°C / %s", method,
+                    defaultBrewValue(method, "dose", "15"), defaultBrewValue(method, "water", "240"),
+                    defaultBrewValue(method, "temp", "92"), defaultBrewValue(method, "time", "2:30"));
+            Button item = subtleButton(summary + "  ›");
+            item.setTextSize(12);
+            item.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+            item.setOnClickListener(v -> showBrewDefaultsDialog(method));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(46));
+            lp.setMargins(0, dp(5), 0, 0);
+            defaults.addView(item, lp);
+        }
+        content.addView(formSection("磨豆机与默认刻度", grinders), fullMargin());
+        content.addView(formSection("冲煮方式默认参数", defaults), fullMargin());
+        Button tvSync = primaryButton(lanExportServer == null ? "开启 TV 局域网同步" : "TV 同步已开启 · 查看配对信息");
+        tvSync.setOnClickListener(v -> showTvSyncDialog());
+        content.addView(formSection("TV 只读同步", text("手机临时开放本机数据，电视用地址与配对码拉取；数据不经过外网。", 13, MUTED, false), tvSync), fullMargin());
+    }
+
+    private void showTvSyncDialog() {
+        if (lanExportServer == null) {
+            try { lanExportServer = new LanExportServer(); lanExportServer.start(); }
+            catch (Exception e) { Toast.makeText(this, "无法开启局域网同步", Toast.LENGTH_SHORT).show(); return; }
+        }
+        String details = "在电视端打开「豆库 TV」，输入：\n地址：" + lanAddress() + ":" + lanExportServer.port + "\n配对码：" + lanExportServer.token + "\n\n服务仅在本应用打开期间有效。";
+        new AlertDialog.Builder(this)
+                .setTitle("TV 局域网同步已开启")
+                .setMessage(details)
+                .setPositiveButton("保持开启", null)
+                .setNegativeButton("关闭服务", (d, w) -> { lanExportServer.stop(); lanExportServer = null; render(); })
+                .show();
+    }
+
+    private void showGrinderSettingsDialog(String initialName, boolean adding) {
+        LinearLayout form = form();
+        EditText name = input("磨豆机名称", initialName);
+        List<EditText> dials = new ArrayList<>();
+        for (String roast : ROAST_OPTIONS) {
+            EditText dial = numberInput(roast + "默认刻度", adding ? "" : defaultDial(initialName, roast));
+            dials.add(dial);
+            form.addView(labeled(roast + "默认刻度", dial));
+        }
+        form.addView(labeled("磨豆机名称", name), 0);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(adding ? "添加磨豆机" : "编辑磨豆机")
+                .setView(scrollForm(form))
+                .setPositiveButton("保存", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String newName = name.getText().toString().trim();
+            if (isBlank(newName)) { name.setError("请输入名称"); return; }
+            List<String> grinders = configuredGrinders();
+            if (!adding) grinders.remove(initialName);
+            if (!grinders.contains(newName)) grinders.add(newName);
+            SharedPreferences.Editor editor = preferences.edit();
+            StringBuilder joined = new StringBuilder();
+            for (String grinder : grinders) { if (joined.length() > 0) joined.append("\n"); joined.append(grinder); }
+            editor.putString("grinders", joined.toString());
+            for (int i = 0; i < ROAST_OPTIONS.length; i++) editor.putString(grinderKey(newName, ROAST_OPTIONS[i]), dials.get(i).getText().toString().trim());
+            editor.apply();
+            dialog.dismiss();
+            render();
+        }));
+        dialog.show();
+    }
+
+    private void showBrewDefaultsDialog(String method) {
+        LinearLayout form = form();
+        EditText dose = numberInput("默认粉量", defaultBrewValue(method, "dose", "15"));
+        EditText water = numberInput("默认水量", defaultBrewValue(method, "water", "240"));
+        EditText temp = numberInput("默认水温", defaultBrewValue(method, "temp", "92"));
+        EditText extraction = durationPickerInput(defaultBrewValue(method, "time", "2:30"));
+        addAll(form, labeled("粉量", withSuffix(dose, "g")), labeled("水量", withSuffix(water, "ml")), labeled("水温", withSuffix(temp, "°C")), labeled("萃取时间", extraction));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(method + "默认参数")
+                .setView(scrollForm(form))
+                .setPositiveButton("保存", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            preferences.edit()
+                    .putString("brew_" + method + "_dose", dose.getText().toString().trim())
+                    .putString("brew_" + method + "_water", water.getText().toString().trim())
+                    .putString("brew_" + method + "_temp", temp.getText().toString().trim())
+                    .putString("brew_" + method + "_time", extraction.getText().toString().trim())
+                    .apply();
+            dialog.dismiss();
+            render();
+        }));
+        dialog.show();
     }
 
     private void addNav(LinearLayout nav, String key, String icon, String label, boolean center) {
@@ -715,9 +1076,9 @@ public class MainActivity extends Activity {
         EditText water = numberInput("水量", brewDraft.water);
         EditText temp = numberInput("水温", brewDraft.temp);
         EditText time = durationPickerInput(brewDraft.extractionTime);
-        content.addView(formSection("冲煮方式", segmented("method", new String[]{"手冲", "意式", "爱乐压", "冷萃"}, inputs, () -> {
-            dose.setText("20"); water.setText("36"); time.setText("0:30");
-        }, () -> brewDraft.method = inputs.method)), fullMargin());
+        content.addView(formSection("冲煮方式", segmented("method", BREW_METHODS, inputs,
+                method -> applyMethodDefaults(method, dose, water, temp, time),
+                () -> brewDraft.method = inputs.method)), fullMargin());
 
         EditText brewTime = timePickerInput(isBlank(brewDraft.brewTime) ? LocalTime.now().format(BREW_TIME_FORMAT) : brewDraft.brewTime);
         content.addView(formSection("记录时间", labeled("时间", brewTime)), fullMargin());
@@ -725,8 +1086,14 @@ public class MainActivity extends Activity {
         TextView ratio = compactRatioField(dose, water);
         content.addView(formSection("粉水", twoColumns(labeled("粉量", withSuffix(dose, "g")), labeled("水量", withSuffix(water, "ml"))), ratio), fullMargin());
 
+        final EditText[] grindDialField = new EditText[1];
         EditText grinder = grinderPickerInput(inputs.grinder, selected -> {
             inputs.grinder = selected;
+            String configuredDial = defaultDial(selected, currentPick.roastLevel);
+            if (!isBlank(configuredDial) && grindDialField[0] != null) {
+                grindDialField[0].setText(configuredDial);
+                inputs.grindDial = configuredDial;
+            }
             inputs.grind = formatGrind(inputs.grinder, inputs.grindDial);
             brewDraft.grinder = selected;
             brewDraft.grind = inputs.grind;
@@ -737,6 +1104,15 @@ public class MainActivity extends Activity {
             brewDraft.grindDial = selected;
             brewDraft.grind = inputs.grind;
         });
+        grindDialField[0] = grindDial;
+        if (isBlank(inputs.grindDial)) {
+            String configuredDial = defaultDial(inputs.grinder, currentPick.roastLevel);
+            if (!isBlank(configuredDial)) {
+                grindDial.setText(configuredDial);
+                inputs.grindDial = configuredDial;
+                inputs.grind = formatGrind(inputs.grinder, configuredDial);
+            }
+        }
         content.addView(formSection("研磨与水温",
                 twoColumns(labeled("磨豆机", grinder), labeled("研磨刻度", grindDial)),
                 twoColumns(labeled("水温", withSuffix(temp, "°C")), labeled("萃取时间", withSuffix(time, "分:秒")))), fullMargin());
@@ -762,8 +1138,12 @@ public class MainActivity extends Activity {
         TextView consume = text("", 13, MUTED, true);
         consume.setGravity(Gravity.CENTER);
         consume.setPadding(0, dp(28), 0, dp(8));
-        Runnable refreshConsume = () -> consume.setText(String.format(Locale.CHINA, "将从库存扣除 %sg，剩余 %sg → %sg",
-                fmt(num(dose, 15)), fmt(currentPick.remainingGram), fmt(Math.max(0, currentPick.remainingGram - num(dose, 15)))));
+        Runnable refreshConsume = () -> {
+            double used = num(dose, 15);
+            double cost = currentPick.totalGram <= 0 ? 0 : used * currentPick.price / currentPick.totalGram;
+            consume.setText(String.format(Locale.CHINA, "将从库存扣除 %sg，剩余 %sg → %sg · 本杯豆子成本 ¥%s",
+                    fmt(used), fmt(currentPick.remainingGram), fmt(Math.max(0, currentPick.remainingGram - used)), fmt(cost)));
+        };
         dose.addTextChangedListener(simpleWatcher(refreshConsume));
         refreshConsume.run();
         content.addView(consume);
@@ -787,9 +1167,9 @@ public class MainActivity extends Activity {
         recentTitle.setOrientation(LinearLayout.HORIZONTAL);
         recentTitle.setGravity(Gravity.CENTER_VERTICAL);
         recentTitle.setPadding(0, dp(8), 0, dp(4));
-        recentTitle.addView(text("最近 7 天冲煮", 20, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
+        recentTitle.addView(text("冲煮记录", 20, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
         content.addView(recentTitle);
-        content.addView(brewGroupedByDayList(db.recentBrews(7), true), fullMargin());
+        content.addView(lazyBrewRecordFeed(), fullMargin());
     }
 
     private void renderStock() {
@@ -823,19 +1203,20 @@ public class MainActivity extends Activity {
             for (int index = 0; index < batches.size(); index++) {
                 Bean bean = batches.get(index);
                 String batchName = group.name + (batches.size() > 1 ? " · " + bean.roastDate + " 批次" : "");
+                if (isConsumed(bean)) {
+                    LocalDate emptyDate = db.lastBrewDate(new long[]{bean.id});
+                    long emptyDays = emptyDate == null ? Long.MIN_VALUE : ChronoUnit.DAYS.between(today, emptyDate);
+                    if (emptyDate != null && emptyDays >= -7 && emptyDays <= 0) {
+                        events.add(new FutureBeanEvent(emptyDate, batchName + " 已喝完", "已消耗完，不再提示赏味期", bean.roaster + " · " + bean.process, "空", CREAM, MUTED));
+                    }
+                    // Consumed batches never get a second event at their tasting deadline.
+                    continue;
+                }
                 LocalDate ready = date(bean.roastDate).plusDays(bean.restDays);
                 long readyDays = ChronoUnit.DAYS.between(today, ready);
                 if (readyDays >= -7 && readyDays <= 30) {
                     String detail = readyDays < 0 ? "已养好 " + (-readyDays) + " 天" : readyDays == 0 ? "今天养豆完成" : "还有 " + readyDays + " 天养好豆";
                     events.add(new FutureBeanEvent(ready, batchName + " 养豆完成", detail, bean.roaster + " · " + bean.process, "养", GREEN_SOFT, GREEN_DARK));
-                }
-                if (isConsumed(bean)) {
-                    LocalDate emptyDate = db.lastBrewDate(new long[]{bean.id});
-                    long emptyDays = ChronoUnit.DAYS.between(today, emptyDate);
-                    if (emptyDays >= -7 && emptyDays <= 0) {
-                        events.add(new FutureBeanEvent(emptyDate, batchName + " 已喝完", "已消耗完，不再提示赏味期", bean.roaster + " · " + bean.process, "空", CREAM, MUTED));
-                    }
-                    continue;
                 }
                 LocalDate best = date(cleanBestBefore(bean));
                 long days = ChronoUnit.DAYS.between(today, best);
@@ -1036,11 +1417,61 @@ public class MainActivity extends Activity {
     }
 
     private void showImagePreview(String imageUri) {
+        int targetSize = getResources().getDisplayMetrics().widthPixels;
+        String key = imageUri + "@" + Math.max(targetSize, dp(48));
+        Bitmap cached = imageCache.get(key);
+        if (cached != null) {
+            ImageView image = new ImageView(this);
+            image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            image.setAdjustViewBounds(true);
+            image.setImageBitmap(cached);
+            new AlertDialog.Builder(this)
+                    .setView(image)
+                    .setNegativeButton("关闭", null)
+                    .setPositiveButton("更换图片", (dialog, which) -> chooseReplacementForMissingImage(imageUri))
+                    .show();
+            return;
+        }
+
+        FrameLayout preview = new FrameLayout(this);
         ImageView image = new ImageView(this);
         image.setScaleType(ImageView.ScaleType.FIT_CENTER);
         image.setAdjustViewBounds(true);
-        setCachedImage(image, imageUri, getResources().getDisplayMetrics().widthPixels);
-        new AlertDialog.Builder(this).setView(image).setPositiveButton("关闭", null).show();
+        preview.addView(image, new FrameLayout.LayoutParams(-1, dp(360)));
+        TextView status = text("正在读取图片…", 14, MUTED, false);
+        status.setGravity(Gravity.CENTER);
+        status.setPadding(dp(24), dp(18), dp(24), dp(18));
+        preview.addView(status, new FrameLayout.LayoutParams(-1, dp(360)));
+        new AlertDialog.Builder(this)
+                .setView(preview)
+                .setNegativeButton("关闭", null)
+                .setPositiveButton("更换图片", (dialog, which) -> chooseReplacementForMissingImage(imageUri))
+                .show();
+        imageExecutor.execute(() -> {
+            Bitmap bitmap = decodeBitmap(imageUri, targetSize);
+            image.post(() -> {
+                if (bitmap != null) {
+                    imageCache.put(key, bitmap);
+                    image.setImageBitmap(bitmap);
+                    status.setVisibility(View.GONE);
+                } else {
+                    status.setText("图片不可用\n点击选择新图替换");
+                    status.setTextColor(AMBER);
+                    status.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                    status.setClickable(true);
+                    status.setOnClickListener(v -> chooseReplacementForMissingImage(imageUri));
+                }
+            });
+        });
+    }
+
+    private void chooseReplacementForMissingImage(String imageUri) {
+        pendingReplacementImageUri = imageUri;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("image/*");
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(intent, PICK_BEAN_IMAGES);
     }
 
     private void setCachedImage(ImageView image, String imageUri, int targetSize) {
@@ -1107,11 +1538,14 @@ public class MainActivity extends Activity {
         grid.addView(statCard("总库存", fmt(s.totalRemaining) + "g"));
         grid.addView(statCard("已记录", s.brewCount + " 杯"));
         grid.addView(statCard("本月消耗", fmt(s.monthUsed) + "g"));
+        grid.addView(statCard("本月豆子成本", "¥" + fmt(s.monthCost)));
+        grid.addView(statCard("累计豆子成本", "¥" + fmt(s.totalBrewCost)));
         grid.addView(statCard("平均评分", s.avgScore > 0
                 ? String.format(Locale.CHINA, "%.1f · %s", s.avgScore, ratingLabel((int) Math.round(s.avgScore))) : "-"));
         content.addView(grid, fullMargin());
 
         content.addView(columnChartCard("近 7 天消耗", "横轴为日期，纵轴为消耗粉量", db.dailyConsumption(7), "g"), fullMargin());
+        content.addView(columnChartCard("近 7 天冲煮成本", "横轴为日期，纵轴为当次豆子用量成本", db.dailyBrewCost(7), "元"), fullMargin());
         content.addView(barChartCard("剩余豆子克重排行", "按豆子汇总当前库存，从高到低展示前 5 款", db.remainingBeanRank(), "g"), fullMargin());
         content.addView(columnChartCard("冲煮时段", "横轴为时间段，纵轴为冲煮杯数", db.hourCounts(), "杯"), fullMargin());
         content.addView(columnChartCard("月度购入开销", "横轴为月份，纵轴为购入开销", db.monthlyPurchaseSpend(), "元"), fullMargin());
@@ -1294,6 +1728,76 @@ public class MainActivity extends Activity {
         return list;
     }
 
+    private View lazyBrewRecordFeed() {
+        LinearLayout feed = new LinearLayout(this);
+        feed.setOrientation(LinearLayout.VERTICAL);
+        feed.setPadding(0, dp(4), 0, dp(2));
+        TextView footer = text("", 12, MUTED, true);
+        footer.setGravity(Gravity.CENTER);
+        footer.setPadding(0, dp(14), 0, dp(10));
+        BrewRecordFeed state = new BrewRecordFeed(feed, footer);
+        state.loadMore();
+        if (pageScroll != null) {
+            pageScroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
+                ScrollView scroll = (ScrollView) view;
+                if (state.loading || state.exhausted || scroll.getChildCount() == 0) return;
+                int remaining = scroll.getChildAt(0).getHeight() - scroll.getHeight() - y;
+                if (remaining < dp(160)) state.loadMore();
+            });
+        }
+        return feed;
+    }
+
+    private class BrewRecordFeed {
+        private static final int PAGE_SIZE = 12;
+        final LinearLayout feed;
+        final TextView footer;
+        int offset;
+        String lastDay = "";
+        boolean loading;
+        boolean exhausted;
+
+        BrewRecordFeed(LinearLayout feed, TextView footer) {
+            this.feed = feed;
+            this.footer = footer;
+        }
+
+        void loadMore() {
+            if (loading || exhausted) return;
+            loading = true;
+            footer.setText(offset == 0 ? "正在加载…" : "正在加载更多…");
+            if (footer.getParent() == null) feed.addView(footer, new LinearLayout.LayoutParams(-1, -2));
+            List<Brew> brews = db.brewsPage(PAGE_SIZE, offset);
+            if (brews.isEmpty() && offset == 0) {
+                TextView empty = text("还没有冲煮记录", 14, MUTED, true);
+                empty.setGravity(Gravity.CENTER);
+                empty.setPadding(dp(16), dp(18), dp(16), dp(18));
+                empty.setBackground(round(PANEL, dp(14), LINE));
+                feed.removeView(footer);
+                feed.addView(empty);
+                exhausted = true;
+                loading = false;
+                return;
+            }
+            feed.removeView(footer);
+            for (Brew brew : brews) {
+                String day = cleanBrewDate(brew.date);
+                if (!day.equals(lastDay)) {
+                    lastDay = day;
+                    feed.addView(brewDayHeader(day, db.brewCountOnDate(day)));
+                }
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                lp.setMargins(0, 0, 0, dp(5));
+                feed.addView(brewGroupedTimelineRow(brew, true), lp);
+            }
+            offset += brews.size();
+            exhausted = brews.size() < PAGE_SIZE;
+            footer.setText(exhausted ? "已加载全部冲煮记录" : "继续下滑加载更多");
+            feed.addView(footer, new LinearLayout.LayoutParams(-1, -2));
+            loading = false;
+        }
+    }
+
     private View brewDayHeader(String day, int count) {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
@@ -1333,10 +1837,11 @@ public class MainActivity extends Activity {
         copy.setPadding(dp(12), dp(10), dp(12), dp(10));
         copy.setBackground(round(PANEL, dp(12), LINE));
         String title = showBeanName ? brew.beanName : brew.method + " · " + String.format(Locale.CHINA, "%.1f 分", brew.score);
-        String detail = String.format(Locale.CHINA, "%s · %.0fg 粉 / %.0fg 水 · %s · %d°C · %s",
+        String detail = String.format(Locale.CHINA, "%s · %.0fg 粉 / %.0fg 水 · ¥%s · %s · %d°C · %s",
                 showBeanName ? brew.method : "冲煮",
                 brew.dose,
                 brew.water,
+                fmt(brew.doseCost),
                 cleanText(brew.grind, "研磨未记录"),
                 brew.temp,
                 cleanText(brew.time, "时间未记录"));
@@ -1605,7 +2110,7 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    private LinearLayout segmented(String field, String[] options, BrewInputs inputs, Runnable onEspressoSelected, Runnable onChanged) {
+    private LinearLayout segmented(String field, String[] options, BrewInputs inputs, StringValueListener onMethodSelected, Runnable onChanged) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(dp(4), dp(4), dp(4), dp(4));
@@ -1618,7 +2123,7 @@ public class MainActivity extends Activity {
             chip.setBackground(round(option.equals(inputs.method) ? CREAM : Color.TRANSPARENT, dp(10), option.equals(inputs.method) ? LINE : Color.TRANSPARENT));
             chip.setOnClickListener(v -> {
                 inputs.method = option;
-                if ("意式".equals(option) && onEspressoSelected != null) onEspressoSelected.run();
+                if (onMethodSelected != null) onMethodSelected.onValue(option);
                 if (onChanged != null) onChanged.run();
                 for (TextView item : views) {
                     boolean active = item.getText().toString().equals(inputs.method);
@@ -1830,6 +2335,9 @@ public class MainActivity extends Activity {
         double total = db.totalConsumedFromStock();
         double week = db.consumptionSince(LocalDate.now().minusDays(6));
         double month = db.consumptionSince(LocalDate.now().minusDays(29));
+        double totalCost = db.brewCostSince(null);
+        double weekCost = db.brewCostSince(LocalDate.now().minusDays(6));
+        double monthCost = db.brewCostSince(LocalDate.now().minusDays(29));
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -1853,9 +2361,9 @@ public class MainActivity extends Activity {
         GridLayout grid = new GridLayout(this);
         grid.setColumnCount(3);
         grid.setPadding(0, dp(10), 0, 0);
-        grid.addView(compactConsumption("总消耗", fmt(total) + "g", GREEN_SOFT, GREEN_DARK));
-        grid.addView(compactConsumption("近一周", fmt(week) + "g", AMBER_SOFT, AMBER));
-        grid.addView(compactConsumption("近一月", fmt(month) + "g", ROSE_SOFT, ROSE));
+        grid.addView(compactConsumption("总消耗", fmt(total) + "g · ¥" + fmt(totalCost), GREEN_SOFT, GREEN_DARK));
+        grid.addView(compactConsumption("近一周", fmt(week) + "g · ¥" + fmt(weekCost), AMBER_SOFT, AMBER));
+        grid.addView(compactConsumption("近一月", fmt(month) + "g · ¥" + fmt(monthCost), ROSE_SOFT, ROSE));
         box.addView(grid);
         return box;
     }
@@ -2942,6 +3450,7 @@ public class MainActivity extends Activity {
         return d;
     }
 
+
     private TextView text(String copy, int sp, int color, boolean bold) {
         TextView t = new TextView(this);
         t.setText(copy);
@@ -2951,6 +3460,7 @@ public class MainActivity extends Activity {
         if (bold) t.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         return t;
     }
+
 
     private EditText input(String hint, String value) {
         EditText e = new EditText(this);
@@ -3094,14 +3604,17 @@ public class MainActivity extends Activity {
         e.setFocusable(false);
         e.setCursorVisible(false);
         e.setCompoundDrawablesWithIntrinsicBounds(0, 0, android.R.drawable.arrow_down_float, 0);
-        e.setOnClickListener(v -> new AlertDialog.Builder(this)
+        e.setOnClickListener(v -> {
+            List<String> options = configuredGrinders();
+            new AlertDialog.Builder(this)
                 .setTitle("选择磨豆机")
-                .setItems(GRINDER_OPTIONS, (dialog, which) -> {
-                    String selected = GRINDER_OPTIONS[which];
+                .setItems(options.toArray(new String[0]), (dialog, which) -> {
+                    String selected = options.get(which);
                     e.setText(selected);
                     if (onPicked != null) onPicked.onValue(selected);
                 })
-                .show());
+                .show();
+        });
         return e;
     }
 
@@ -3780,6 +4293,7 @@ public class MainActivity extends Activity {
         double score;
         String note;
         String imageUris;
+        double doseCost;
 
         String dateLabel() {
             return isBlank(brewTime) ? date : date + " " + brewTime;
@@ -3789,6 +4303,8 @@ public class MainActivity extends Activity {
     static class Stats {
         double totalRemaining;
         double monthUsed;
+        double monthCost;
+        double totalBrewCost;
         int brewCount;
         double avgScore;
     }
@@ -3845,13 +4361,13 @@ public class MainActivity extends Activity {
 
     static class CoffeeDb extends SQLiteOpenHelper {
         CoffeeDb(Context context) {
-            super(context, "coffee_cellar.db", null, 12);
+            super(context, "coffee_cellar.db", null, 13);
         }
 
         @Override
         public void onCreate(SQLiteDatabase db) {
             db.execSQL("CREATE TABLE beans(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT,roaster TEXT,bean_type TEXT,is_blend INTEGER DEFAULT 0,is_single_origin INTEGER DEFAULT 0,origin TEXT,process TEXT,roast_level TEXT,flavor_tags TEXT,blend_details TEXT,image_uris TEXT,package_image_uris TEXT,bean_image_uris TEXT,total_gram REAL,remaining_gram REAL,price REAL,purchase_date TEXT,roast_date TEXT,open_date TEXT,rest_days INTEGER DEFAULT 7,best_before_date TEXT)");
-            db.execSQL("CREATE TABLE brews(id INTEGER PRIMARY KEY AUTOINCREMENT,bean_id INTEGER,date TEXT,brew_time TEXT,method TEXT,dose REAL,water REAL,grind TEXT,temp INTEGER,time TEXT,score REAL,note TEXT,image_uris TEXT)");
+            db.execSQL("CREATE TABLE brews(id INTEGER PRIMARY KEY AUTOINCREMENT,bean_id INTEGER,date TEXT,brew_time TEXT,method TEXT,dose REAL,water REAL,grind TEXT,temp INTEGER,time TEXT,score REAL,note TEXT,image_uris TEXT,dose_cost REAL DEFAULT 0)");
         }
 
         @Override
@@ -3883,6 +4399,10 @@ public class MainActivity extends Activity {
             if (oldVersion < 10) db.execSQL("ALTER TABLE beans ADD COLUMN is_blend INTEGER DEFAULT 0");
             if (oldVersion < 11) db.execSQL("ALTER TABLE beans ADD COLUMN is_single_origin INTEGER DEFAULT 0");
             if (oldVersion < 12) db.execSQL("ALTER TABLE beans ADD COLUMN rest_days INTEGER DEFAULT 7");
+            if (oldVersion < 13) {
+                db.execSQL("ALTER TABLE brews ADD COLUMN dose_cost REAL DEFAULT 0");
+                db.execSQL("UPDATE brews SET dose_cost = COALESCE((SELECT CASE WHEN total_gram > 0 THEN brews.dose * price / total_gram ELSE 0 END FROM beans WHERE beans.id = brews.bean_id), 0)");
+            }
         }
 
         void seedIfEmpty() {
@@ -3930,6 +4450,14 @@ public class MainActivity extends Activity {
             ContentValues v = new ContentValues();
             putBeanValues(v, bean);
             getWritableDatabase().update("beans", v, "id = ?", new String[]{String.valueOf(bean.id)});
+        }
+
+        void updateBeanImageUris(long beanId, String images, String packageImages, String beanImages) {
+            ContentValues v = new ContentValues();
+            v.put("image_uris", cleanOptional(images));
+            v.put("package_image_uris", cleanOptional(packageImages));
+            v.put("bean_image_uris", cleanOptional(beanImages));
+            getWritableDatabase().update("beans", v, "id = ?", new String[]{String.valueOf(beanId)});
         }
 
         void updateBeanBase(Bean bean) {
@@ -4006,8 +4534,11 @@ public class MainActivity extends Activity {
             v.put("score", score);
             v.put("note", clean(note, ""));
             v.put("image_uris", cleanOptional(imageUris));
+            v.put("dose_cost", brewCost(db, beanId, dose));
             db.insert("brews", null, v);
             db.execSQL("UPDATE beans SET remaining_gram = MAX(0, remaining_gram - ?) WHERE id = ?", new Object[]{dose, beanId});
+            db.execSQL("UPDATE beans SET open_date = ? WHERE id = ? AND (open_date IS NULL OR TRIM(open_date) = '')",
+                    new Object[]{cleanBrewDate(date), beanId});
         }
 
         void updateBrewDetails(long brewId, String date, String brewTime, String method, double score) {
@@ -4018,6 +4549,59 @@ public class MainActivity extends Activity {
             v.put("score", Math.max(0, Math.min(6, score)));
             getWritableDatabase().update("brews", v, "id = ?", new String[]{String.valueOf(brewId)});
         }
+
+        void updateBrewImageUris(long brewId, String images) {
+            ContentValues v = new ContentValues();
+            v.put("image_uris", cleanOptional(images));
+            getWritableDatabase().update("brews", v, "id = ?", new String[]{String.valueOf(brewId)});
+        }
+
+        int replaceImageUri(String oldUri, String newUri) {
+            if (oldUri == null || oldUri.trim().isEmpty() || newUri == null || newUri.trim().isEmpty()) return 0;
+            SQLiteDatabase db = getWritableDatabase();
+            int changed = 0;
+            Cursor beans = db.rawQuery("SELECT id, image_uris, package_image_uris, bean_image_uris FROM beans", null);
+            while (beans.moveToNext()) {
+                String images = replaceExactImageUri(beans.getString(1), oldUri, newUri);
+                String packageImages = replaceExactImageUri(beans.getString(2), oldUri, newUri);
+                String beanImages = replaceExactImageUri(beans.getString(3), oldUri, newUri);
+                if (!sameImageUris(images, beans.getString(1)) || !sameImageUris(packageImages, beans.getString(2)) || !sameImageUris(beanImages, beans.getString(3))) {
+                    updateBeanImageUris(beans.getLong(0), images, packageImages, beanImages);
+                    changed++;
+                }
+            }
+            beans.close();
+            Cursor brews = db.rawQuery("SELECT id, image_uris FROM brews", null);
+            while (brews.moveToNext()) {
+                String images = replaceExactImageUri(brews.getString(1), oldUri, newUri);
+                if (!sameImageUris(images, brews.getString(1))) {
+                    updateBrewImageUris(brews.getLong(0), images);
+                    changed++;
+                }
+            }
+            brews.close();
+            return changed;
+        }
+
+        private static String replaceExactImageUri(String raw, String oldUri, String newUri) {
+            if (raw == null || raw.trim().isEmpty()) return "";
+            StringBuilder out = new StringBuilder();
+            for (String line : raw.split("\\n")) {
+                String value = line.trim();
+                if (value.isEmpty()) continue;
+                if (value.equals(oldUri)) value = newUri;
+                if (out.length() > 0) out.append("\n");
+                out.append(value);
+            }
+            return out.toString();
+        }
+
+        private static boolean sameImageUris(String left, String right) {
+            String a = left == null ? "" : left.trim();
+            String b = right == null ? "" : right.trim();
+            return a.equals(b);
+        }
+
 
         void deleteBrewAndRestoreStock(long brewId, long beanId, double dose) {
             SQLiteDatabase db = getWritableDatabase();
@@ -4039,9 +4623,12 @@ public class MainActivity extends Activity {
             try {
                 ContentValues v = new ContentValues();
                 v.put("bean_id", newBeanId);
+                v.put("dose_cost", brewCost(db, newBeanId, dose));
                 db.update("brews", v, "id = ?", new String[]{String.valueOf(brewId)});
                 db.execSQL("UPDATE beans SET remaining_gram = MIN(total_gram, remaining_gram + ?) WHERE id = ?", new Object[]{dose, oldBeanId});
                 db.execSQL("UPDATE beans SET remaining_gram = MAX(0, remaining_gram - ?) WHERE id = ?", new Object[]{dose, newBeanId});
+                db.execSQL("UPDATE beans SET open_date = (SELECT date FROM brews WHERE id = ?) WHERE id = ? AND (open_date IS NULL OR TRIM(open_date) = '')",
+                        new Object[]{brewId, newBeanId});
                 db.setTransactionSuccessful();
             } finally {
                 db.endTransaction();
@@ -4141,6 +4728,26 @@ public class MainActivity extends Activity {
             return out;
         }
 
+        List<Brew> brewsPage(int limit, int offset) {
+            int safeLimit = Math.max(1, limit);
+            int safeOffset = Math.max(0, offset);
+            Cursor c = getReadableDatabase().rawQuery(
+                    "SELECT brews.*, beans.name AS bean_name FROM brews JOIN beans ON beans.id = brews.bean_id " +
+                            "ORDER BY date DESC, brew_time DESC, brews.id DESC LIMIT " + safeLimit + " OFFSET " + safeOffset,
+                    null);
+            List<Brew> out = new ArrayList<>();
+            while (c.moveToNext()) out.add(readBrew(c));
+            c.close();
+            return out;
+        }
+
+        int brewCountOnDate(String day) {
+            Cursor c = getReadableDatabase().rawQuery("SELECT COUNT(*) FROM brews WHERE date = ?", new String[]{day});
+            int count = c.moveToFirst() ? c.getInt(0) : 0;
+            c.close();
+            return count;
+        }
+
         List<Brew> recentBrews(int days) {
             LocalDate since = LocalDate.now().minusDays(Math.max(1, days) - 1);
             Cursor c = getReadableDatabase().rawQuery(
@@ -4223,11 +4830,13 @@ public class MainActivity extends Activity {
             Cursor c = getReadableDatabase().rawQuery("SELECT COALESCE(SUM(remaining_gram),0) FROM beans", null);
             if (c.moveToFirst()) s.totalRemaining = c.getDouble(0);
             c.close();
-            c = getReadableDatabase().rawQuery("SELECT COUNT(*), COALESCE(AVG(score),0), COALESCE(SUM(CASE WHEN date >= ? THEN dose ELSE 0 END),0) FROM brews", new String[]{LocalDate.now().withDayOfMonth(1).toString()});
+            c = getReadableDatabase().rawQuery("SELECT COUNT(*), COALESCE(AVG(score),0), COALESCE(SUM(CASE WHEN date >= ? THEN dose ELSE 0 END),0), COALESCE(SUM(CASE WHEN date >= ? THEN dose_cost ELSE 0 END),0), COALESCE(SUM(dose_cost),0) FROM brews", new String[]{LocalDate.now().withDayOfMonth(1).toString(), LocalDate.now().withDayOfMonth(1).toString()});
             if (c.moveToFirst()) {
                 s.brewCount = c.getInt(0);
                 s.avgScore = c.getDouble(1);
                 s.monthUsed = c.getDouble(2);
+                s.monthCost = c.getDouble(3);
+                s.totalBrewCost = c.getDouble(4);
             }
             c.close();
             return s;
@@ -4243,6 +4852,19 @@ public class MainActivity extends Activity {
             Cursor c = getReadableDatabase().rawQuery(sql, args);
             double total = 0;
             if (c.moveToFirst()) total = c.getDouble(0);
+            c.close();
+            return total;
+        }
+
+        double brewCostSince(LocalDate since) {
+            String sql = "SELECT COALESCE(SUM(dose_cost),0) FROM brews";
+            String[] args = null;
+            if (since != null) {
+                sql += " WHERE date >= ?";
+                args = new String[]{since.toString()};
+            }
+            Cursor c = getReadableDatabase().rawQuery(sql, args);
+            double total = c.moveToFirst() ? c.getDouble(0) : 0;
             c.close();
             return total;
         }
@@ -4263,6 +4885,25 @@ public class MainActivity extends Activity {
                 LocalDate day = parse(date);
                 String label = String.format(Locale.CHINA, "%02d/%02d", day.getMonthValue(), day.getDayOfMonth());
                 for (ChartItem item : out) if (item.label.equals(label)) item.value = value;
+            }
+            c.close();
+            return out;
+        }
+
+        List<ChartItem> dailyBrewCost(int days) {
+            List<ChartItem> out = new ArrayList<>();
+            LocalDate start = LocalDate.now().minusDays(Math.max(1, days) - 1);
+            for (int i = 0; i < days; i++) {
+                LocalDate day = start.plusDays(i);
+                out.add(new ChartItem(String.format(Locale.CHINA, "%02d/%02d", day.getMonthValue(), day.getDayOfMonth()), 0));
+            }
+            Cursor c = getReadableDatabase().rawQuery(
+                    "SELECT date, COALESCE(SUM(dose_cost),0) FROM brews WHERE date >= ? GROUP BY date ORDER BY date",
+                    new String[]{start.toString()});
+            while (c.moveToNext()) {
+                LocalDate day = parse(c.getString(0));
+                String label = String.format(Locale.CHINA, "%02d/%02d", day.getMonthValue(), day.getDayOfMonth());
+                for (ChartItem item : out) if (item.label.equals(label)) item.value = c.getDouble(1);
             }
             c.close();
             return out;
@@ -4355,8 +4996,8 @@ public class MainActivity extends Activity {
 
         LocalDate lastBrewDate(long[] beanIds) {
             Cursor c = getReadableDatabase().rawQuery("SELECT MAX(date) FROM brews WHERE bean_id IN " + inClause(beanIds), null);
-            LocalDate result = LocalDate.now();
-            if (c.moveToFirst()) result = parse(c.getString(0));
+            LocalDate result = null;
+            if (c.moveToFirst() && !isBlank(c.getString(0))) result = parse(c.getString(0));
             c.close();
             return result;
         }
@@ -4534,7 +5175,19 @@ public class MainActivity extends Activity {
             b.score = c.getDouble(c.getColumnIndexOrThrow("score"));
             b.note = c.getString(c.getColumnIndexOrThrow("note"));
             b.imageUris = cleanOptional(c.getString(c.getColumnIndexOrThrow("image_uris")));
+            b.doseCost = c.getDouble(c.getColumnIndexOrThrow("dose_cost"));
             return b;
+        }
+
+        private double brewCost(SQLiteDatabase db, long beanId, double dose) {
+            Cursor c = db.rawQuery("SELECT total_gram, price FROM beans WHERE id = ?", new String[]{String.valueOf(beanId)});
+            double cost = 0;
+            if (c.moveToFirst()) {
+                double total = c.getDouble(0);
+                if (total > 0) cost = Math.max(0, dose) * Math.max(0, c.getDouble(1)) / total;
+            }
+            c.close();
+            return cost;
         }
 
         private String clean(String raw, String fallback) {
